@@ -4,96 +4,96 @@
 #include <unistd.h>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <string>
 
 using namespace std;
 
-constexpr int CHUNK_SIZE = 1024;
-constexpr int PORT = 8082;
+struct Packet {
+    uint32_t number;
+    char data[1024];
+};
 
-bool receiveFile(int sock, ofstream& file, const string& partial, const char* output) {
-    char packet[sizeof(uint32_t) + CHUNK_SIZE];
-    sockaddr_in sender{};
+bool receiveFile(int sock, const string& output) {
+    string partial = output + ".part";
+    ofstream file(partial, ios::binary);
+    if (!file) {
+        cerr << "Could not create the output file.\n";
+        return false;
+    }
+
+    // 3. Receive chunks in order and write each one once
+    cout << "Receiver waiting on port 8082..." << endl;
     uint32_t expected = 0;
-    bool started = false;
-    bool finished = false;
+    bool complete = false;
     pollfd input{sock, POLLIN, 0};
-
-    while (true) {
-        // Stay briefly after the final ACK in case the sender needs it again.
-        int timeout = finished ? 5500 : (started ? 8000 : -1);
-        int ready = poll(&input, 1, timeout);
-        if (ready == 0) {
-            if (!finished) {
-                cerr << "Transfer timed out.\n";
-            }
-            return finished;
-        }
-        if (ready < 0) {
-            perror("poll");
-            return false;
-        }
-
-        sockaddr_in from{};
-        socklen_t fromSize = sizeof(from);
-        auto count = recvfrom(sock, packet, sizeof(packet), MSG_TRUNC,
-                              reinterpret_cast<sockaddr*>(&from), &fromSize);
-        if (count < 0) {
+    int waitTime = -1;  // Wait for the sender to start
+    int ready;
+    while ((ready = poll(&input, 1, waitTime)) > 0) {
+        Packet packet;
+        sockaddr_in sender{};
+        socklen_t senderSize = sizeof(sender);
+        int bytes = recvfrom(sock, &packet, sizeof(packet), MSG_TRUNC,
+                             (sockaddr*)&sender, &senderSize);
+        int header = sizeof(packet.number);
+        if (bytes < 0) {
             perror("recvfrom");
-            return false;
+            break;
         }
-        if (count < static_cast<ssize_t>(sizeof(uint32_t)) ||
-            count > static_cast<ssize_t>(sizeof(packet))) {
+        if (bytes < header || bytes > static_cast<int>(sizeof(packet))) {
             continue;
         }
 
-        uint32_t number{};
-        memcpy(&number, packet, sizeof(number));
-        uint32_t sequence = ntohl(number);
-        if (!started && sequence == 0) {
-            sender = from;
-            started = true;
-        }
-        if (!started || from.sin_addr.s_addr != sender.sin_addr.s_addr ||
-            from.sin_port != sender.sin_port) {
-            continue;
-        }
-
-        if (!finished && sequence == expected) {
-            auto bytes = count - static_cast<ssize_t>(sizeof(number));
-            if (bytes > 0) {
-                file.write(packet + sizeof(number), bytes);
-                if (!file) {
-                    cerr << "Could not write to the output file.\n";
-                    return false;
-                }
-            } else {
+        uint32_t number = ntohl(packet.number);
+        if (!complete && number == expected) {
+            if (waitTime == -1 &&
+                connect(sock, (sockaddr*)&sender, senderSize) < 0) {
+                perror("connect");
+                break;
+            }
+            waitTime = 8000;
+            if (bytes == header) {
                 file.close();
-                if (!file || rename(partial.c_str(), output) != 0) {
-                    cerr << "Could not save the output file.\n";
-                    return false;
+                if (!file || rename(partial.c_str(), output.c_str()) != 0) {
+                    cerr << "Could not save the file.\n";
+                    break;
                 }
-                finished = true;
+                complete = true;
+                waitTime = 5500;  // Allow retries if the final ACK is lost
                 cout << "File saved to " << output << endl;
+            } else {
+                file.write(packet.data, bytes - header);
+                if (!file) {
+                    cerr << "Could not write the file.\n";
+                    break;
+                }
             }
             ++expected;
-        } else if (sequence != expected - 1) {
+        } else if (waitTime == -1 || number != expected - 1) {
             continue;
         }
 
-        // A duplicate gets another ACK without writing its bytes again.
-        if (sendto(sock, &number, sizeof(number), 0,
-                   reinterpret_cast<sockaddr*>(&from), fromSize) < 0) {
-            perror("sendto");
-            return false;
+        // 4. ACK the chunk, even if it was a duplicate
+        if (send(sock, &packet.number, sizeof(packet.number), 0) < 0) {
+            perror("send");
+            break;
         }
     }
+
+    if (ready < 0) {
+        perror("poll");
+    }
+    if (!complete) {
+        file.close();
+        remove(partial.c_str());
+        cerr << "Transfer did not complete.\n";
+    }
+    return complete && ready == 0;
 }
 
 int main(int argc, char* argv[]) {
+    // 1. Choose an output file and create a UDP socket
     if (argc != 2) {
         cerr << "Usage: ./receiver OUTPUT_FILE\n";
         return 1;
@@ -104,32 +104,20 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    // 2. Bind to localhost on port 8082
     sockaddr_in address{};
     address.sin_family = AF_INET;
-    address.sin_port = htons(PORT);
-    address.sin_addr.s_addr = INADDR_ANY;
-    if (bind(sock, reinterpret_cast<sockaddr*>(&address), sizeof(address)) < 0) {
+    address.sin_port = htons(8082);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(sock, (sockaddr*)&address, sizeof(address)) < 0) {
         perror("bind");
         close(sock);
         return 1;
     }
 
-    string partial = string(argv[1]) + ".part";
-    ofstream file(partial, ios::binary);
-    if (!file) {
-        cerr << "Could not create the output file.\n";
-        close(sock);
-        return 1;
-    }
+    bool complete = receiveFile(sock, argv[1]);
 
-    cout << "Receiver waiting on port " << PORT << "..." << endl;
-    bool ok = receiveFile(sock, file, partial, argv[1]);
-    if (file.is_open()) {
-        file.close();
-    }
-    if (!ok) {
-        remove(partial.c_str());
-    }
+    // 5. Close the socket
     close(sock);
-    return ok ? 0 : 1;
+    return complete ? 0 : 1;
 }

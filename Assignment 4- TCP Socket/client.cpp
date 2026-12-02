@@ -1,59 +1,41 @@
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <unistd.h>
-#include <cstdio>
 #include <iostream>
 #include <string>
 
 using namespace std;
 
-bool exchangeMessage(int sock) {
-    cout << "Connected to server!\n";
-    cout << "Enter message: ";
-    string message;
-    getline(cin, message);
-
-    // TCP may send fewer bytes than requested.
-    for (size_t sent = 0; sent < message.size();) {
-        auto written = send(sock, message.data() + sent, message.size() - sent, MSG_NOSIGNAL);
-        if (written <= 0) {
-            return false;
-        }
-        sent += written;
-    }
-
-    // End the request so the server can reply.
-    if (shutdown(sock, SHUT_WR) < 0) {
-        return false;
-    }
-
-    cout << "Server response: ";
-    char buffer[1024];
-    int count;
-    while ((count = recv(sock, buffer, sizeof(buffer), 0)) > 0) {
-        cout.write(buffer, count);
-    }
-    cout << '\n';
-    return count == 0;
-}
-
-int main(int argc, char* argv[]) {
-    const char* serverIp = argc > 1 ? argv[1] : "127.0.0.1";
-
+int main() {
+    // 1. Create socket
     int sock = socket(AF_INET, SOCK_STREAM, 0);
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(8080);
-    address.sin_addr.s_addr = inet_addr(serverIp);
 
-    bool ok = sock >= 0 &&
-              connect(sock, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 &&
-              exchangeMessage(sock);
-    if (!ok) {
-        perror("Client failed");
+    // 2. Define server address (127.0.0.1:8080)
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(8080);
+    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+
+    // 3. Connect to server
+    if (connect(sock, (sockaddr*)&addr, sizeof(addr)) < 0) {
+        cerr << "Connection failed\n";
+        return 1;
     }
-    if (sock >= 0) {
-        close(sock);
+
+    // 4. Send message
+    cout << "Enter message: ";
+    string msg;
+    getline(cin, msg);
+    send(sock, msg.c_str(), msg.size(), 0);
+
+    // 5. Receive response
+    char buffer[1024] = {0};
+    int bytes = recv(sock, buffer, sizeof(buffer) - 1, 0);
+    if (bytes > 0) {
+        cout << "Server response: " << buffer << '\n';
     }
-    return ok ? 0 : 1;
+
+    // 6. Close socket
+    close(sock);
+    return 0;
 }

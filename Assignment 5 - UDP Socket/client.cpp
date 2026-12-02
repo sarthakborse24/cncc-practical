@@ -9,51 +9,8 @@
 
 using namespace std;
 
-bool echoMessage(int sock, const sockaddr_in& server, const string& message) {
-    timeval timeout{3, 0};
-    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0) {
-        perror("setsockopt");
-        return false;
-    }
-    if (sendto(sock, message.data(), message.size(), 0,
-               reinterpret_cast<const sockaddr*>(&server), sizeof(server)) < 0) {
-        perror("sendto");
-        return false;
-    }
-
-    char reply[1024];
-    sockaddr_in from{};
-    socklen_t fromSize = sizeof(from);
-    auto count = recvfrom(sock, reply, sizeof(reply), MSG_TRUNC,
-                          reinterpret_cast<sockaddr*>(&from), &fromSize);
-    if (count < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            cerr << "No reply after 3 seconds.\n";
-        } else {
-            perror("recvfrom");
-        }
-        return false;
-    }
-    if (from.sin_addr.s_addr != server.sin_addr.s_addr || from.sin_port != server.sin_port ||
-        count > static_cast<ssize_t>(sizeof(reply))) {
-        cerr << "Unexpected UDP reply.\n";
-        return false;
-    }
-    cout << "Server reply: ";
-    cout.write(reply, count) << '\n';
-    return true;
-}
-
-int main(int argc, char* argv[]) {
-    sockaddr_in server{};
-    server.sin_family = AF_INET;
-    server.sin_port = htons(8081);
-    const char* ip = argc > 1 ? argv[1] : "127.0.0.1";
-    if (inet_pton(AF_INET, ip, &server.sin_addr) != 1) {
-        cerr << "Enter a valid server IPv4 address.\n";
-        return 1;
-    }
-
+int main() {
+    // 1. Read a message and create a UDP socket
     cout << "Enter message: ";
     string message;
     if (!getline(cin, message) || message.size() > 1024) {
@@ -66,7 +23,44 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    bool ok = echoMessage(sock, server, message);
+    // 2. Set the server address and a three-second timeout
+    sockaddr_in server{};
+    server.sin_family = AF_INET;
+    server.sin_port = htons(8081);
+    server.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+    timeval timeout{3, 0};
+    if (setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0) {
+        perror("setsockopt");
+        close(sock);
+        return 1;
+    }
+
+    // 3. Send one datagram
+    if (sendto(sock, message.data(), message.size(), 0,
+               (sockaddr*)&server, sizeof(server)) < 0) {
+        perror("sendto");
+        close(sock);
+        return 1;
+    }
+
+    // 4. Receive the reply or report a timeout
+    char reply[1024];
+    sockaddr_in from{};
+    socklen_t fromSize = sizeof(from);
+    int bytes = recvfrom(sock, reply, sizeof(reply), MSG_TRUNC, (sockaddr*)&from, &fromSize);
+    bool ok = bytes >= 0 && bytes <= static_cast<int>(sizeof(reply)) &&
+              from.sin_port == server.sin_port && from.sin_addr.s_addr == server.sin_addr.s_addr;
+    if (ok) {
+        cout << "Server reply: ";
+        cout.write(reply, bytes) << '\n';
+    } else if (bytes < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        cerr << "No reply after 3 seconds.\n";
+    } else {
+        cerr << "Could not receive a valid reply.\n";
+    }
+
+    // 5. Close the socket
     close(sock);
     return ok ? 0 : 1;
 }
